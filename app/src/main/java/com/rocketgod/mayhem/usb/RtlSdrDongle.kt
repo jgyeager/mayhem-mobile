@@ -81,6 +81,8 @@ open class RtlSdrDongle(private val sink: Sink) {
         private const val CHECK_VAL = 0x69
         private const val TIMEOUT = 300
         private const val STALL_MS = 2000L
+        /** How long to read one at a time before trying for a pool of reads again. */
+        private const val SYNC_MS = 300_000L
     }
 
     @Volatile var running = false; private set
@@ -226,12 +228,14 @@ open class RtlSdrDongle(private val sink: Sink) {
             .onFailure { sink.log("RTL-SDR: bias tee write failed — ${it.message}") }
     }
     private var dbgBuffers = 0
+    private var syncTold = false
 
     /** Blocking: opens the dongle, brings it up and streams until [abort] or an error. Run on its own thread. */
     fun run(ctx: Context, device: UsbDevice, onStatus: (String) -> Unit) {
         if (running) return
         running = true; stop = false
         appliedFreq = 0L; appliedRate = 0; appliedGain = Int.MAX_VALUE; appliedBiasTee = false; dbgBuffers = 0
+        syncTold = false
         appliedRtlAgc = -1
         directSampling = false; upconvert = false
         quietRetune = false; needQuietRetune = false; retuneAfter = 0L
@@ -340,22 +344,34 @@ open class RtlSdrDongle(private val sink: Sink) {
     /**
      * Stream with a deep pool of reads in flight so a brief host stall does not overflow the dongle and drop samples
      * (the loss heard as audio pops): sixteen of 64 KB, ~0.2 s at 2.4 Msps (Android before 9 caps a queued read at
-     * 16 KB, so there twelve of 16 KB). Returns when the rate must change or on stop, or true when the dongle has
-     * delivered nothing for two seconds, which run() answers by reopening it.
+     * 16 KB, so there twelve of 16 KB). A phone short of memory can refuse the 64 KB reads after a reopen although
+     * it took them at first, so 16 KB ones are tried before giving the pool up. Returns when the rate must change or
+     * on stop, or true when the dongle has delivered nothing for two seconds, which run() answers by reopening it.
      */
     private fun streamUntilRateChange(c: UsbDeviceConnection, rx: UsbEndpoint, onStatus: (String) -> Unit): Boolean {
         val big = android.os.Build.VERSION.SDK_INT >= 28
-        val nbuf = if (big) 16 else 12; val bufSz = if (big) 65536 else 16384
-        val buffers = Array(nbuf) { ByteBuffer.allocateDirect(bufSz) }
+        val nbuf = if (big) 16 else 12; var bufSz = if (big) 65536 else 16384
+        var buffers = Array(nbuf) { ByteBuffer.allocateDirect(bufSz) }
         val reqs = ArrayList<UsbRequest>(nbuf)
-        for (i in 0 until nbuf) {
-            val r = UsbRequest()
-            if (!r.initialize(c, rx)) break
-            r.clientData = i; buffers[i].clear()
-            if (!r.queue(buffers[i])) { r.close(); break }
-            reqs.add(r)
+        fun fill() {
+            for (i in 0 until nbuf) {
+                val r = UsbRequest()
+                if (!r.initialize(c, rx)) break
+                r.clientData = i; buffers[i].clear()
+                if (!r.queue(buffers[i])) { r.close(); break }
+                reqs.add(r)
+            }
         }
-        if (reqs.isEmpty()) { streamSync(c, rx, onStatus); return false }
+        fill()
+        if (reqs.size < 4 && bufSz > 16384) {
+            if (!syncTold) sink.log("RTL-SDR: only ${reqs.size} of $nbuf large reads were accepted, using small ones")
+            UsbRequests.drainAndClose(c, reqs.toList()); reqs.clear()
+            bufSz = 16384; buffers = Array(nbuf) { ByteBuffer.allocateDirect(bufSz) }
+            fill()
+        }
+        if (reqs.isEmpty()) return streamSync(c, rx, onStatus)
+        if (syncTold) sink.log("RTL-SDR: async RX is back")
+        syncTold = false
         // a fresh pool: at the start, after a rate change or a drained retune (not lost samples)
         sink.poolStarted(appliedRate, reqs.size * bufSz / 2, bufSz / 2)
         val scratch = ByteArray(bufSz)
@@ -423,19 +439,28 @@ open class RtlSdrDongle(private val sink: Sink) {
         return false
     }
 
-    private fun streamSync(c: UsbDeviceConnection, rx: UsbEndpoint, onStatus: (String) -> Unit) {
-        sink.log("RTL-SDR: async RX unavailable — synchronous fallback")
+    /**
+     * One read at a time, for when no pool can be had. Samples are lost between reads, so it is not kept up for
+     * good: it returns after a while for the pool to be tried again, or true when nothing has come for two seconds.
+     */
+    private fun streamSync(c: UsbDeviceConnection, rx: UsbEndpoint, onStatus: (String) -> Unit): Boolean {
+        if (!syncTold) sink.log("RTL-SDR: async RX unavailable — synchronous fallback")
+        syncTold = true
         val buf = ByteArray(16384)
-        var fails = 0
+        val began = System.currentTimeMillis()
+        var lastData = began
         sink.poolStarted(appliedRate, buf.size / 2, buf.size / 2)
         while (!stop && targetRateHz == appliedRate) {
             applyPending()
             applyBias()
             val n = c.bulkTransfer(rx, buf, buf.size, 500)
-            if (n > 0) { fails = 0; probe(buf, n, onStatus); runCatching { sink.onIq(buf, n) } }
-            else if (n < 0 && ++fails >= 200) { sink.log("RTL-SDR: bulk reads keep failing — dongle gone, stopping"); stop = true }
+            val now = System.currentTimeMillis()
+            if (n > 0) { lastData = now; probe(buf, n, onStatus); runCatching { sink.onIq(buf, n) } }
+            else if (now - lastData > STALL_MS) return true
             else if (n < 0) Thread.sleep(2)
+            if (now - began > SYNC_MS) return false
         }
+        return false
     }
 
     /** The first few buffers, logged: a dongle delivering nothing reads as a flat line, not as zeros. */
