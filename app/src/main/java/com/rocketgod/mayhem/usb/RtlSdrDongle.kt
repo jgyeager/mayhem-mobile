@@ -63,6 +63,8 @@ open class RtlSdrDongle(private val sink: Sink) {
         const val MAX_GAIN_DB = 48.8
         /** [targetGainTenthDb] value that hands the gain to the R82xx's own automatic gain. */
         const val GAIN_AUTO = -1
+        /** What [targetOutputStep] starts at: about 13.5 dB. */
+        const val OUTPUT_STEP = 8
         private const val DEMODB = 0; private const val USBB = 1; private const val SYSB = 2; private const val IICB = 6
         private const val USB_SYSCTL = 0x2000; private const val USB_EPA_CTL = 0x2148; private const val USB_EPA_MAXPKT = 0x2158
         private const val DEMOD_CTL = 0x3000; private const val DEMOD_CTL_1 = 0x300b
@@ -93,6 +95,12 @@ open class RtlSdrDongle(private val sink: Sink) {
     @Volatile var targetRateHz = 2_000_000
     /** Tuner gain in tenths of a dB. Near the top by default: too little gain reads as static. */
     @Volatile var targetGainTenthDb = 400
+    /**
+     * The R82xx's output stage, 0 to 15 in steps of about 3.5 dB. The usual 8 suits wide streams. A narrow one is
+     * averaged down so far that a weak aerial's noise no longer moves the samples, and then more here helps.
+     */
+    @Volatile var targetOutputStep = OUTPUT_STEP
+        set(value) { field = value.coerceIn(0, 15) }
     /** RTL-SDR Blog bias tee (GPIO0 → ~4.5 V on the antenna port for an inline LNA). Off unless the user turns it on. */
     @Volatile var targetBiasTee = false
     /** The R82xx's own automatic gain in place of [targetGainTenthDb]. */
@@ -211,6 +219,7 @@ open class RtlSdrDongle(private val sink: Sink) {
     @Volatile var appliedFreq = 0L; private set
     @Volatile private var appliedRate = 0
     @Volatile private var appliedGain = Int.MAX_VALUE
+    @Volatile private var appliedOutput = OUTPUT_STEP
     @Volatile private var appliedBiasTee = false
     @Volatile private var appliedRtlAgc = -1
     @Volatile private var appliedPpm = 0
@@ -333,7 +342,7 @@ open class RtlSdrDongle(private val sink: Sink) {
         initTuner()
         setSampleRate(targetRateHz); appliedRate = targetRateHz
         setCenterFreq(targetFreqHz); appliedFreq = targetFreqHz
-        val g = wantGain(); applyGain(g); appliedGain = g
+        val g = wantGain(); val out = targetOutputStep; applyGain(g, out); appliedGain = g; appliedOutput = out
         applyRtlAgc()
         resetBuffer()
         sink.streaming(label, targetRateHz)
@@ -473,7 +482,7 @@ open class RtlSdrDongle(private val sink: Sink) {
         if (mx - mn < 3) { sink.log("RTL-SDR: the samples barely move, check the antenna and try another USB port"); onStatus("RTL-SDR: no signal, check the antenna and the cable") }
     }
 
-    private fun pending() = targetFreqHz != appliedFreq || wantGain() != appliedGain ||
+    private fun pending() = targetFreqHz != appliedFreq || wantGain() != appliedGain || targetOutputStep != appliedOutput ||
         (if (rtlAgc) 1 else 0) != appliedRtlAgc || ppm != appliedPpm
 
     /**
@@ -506,10 +515,10 @@ open class RtlSdrDongle(private val sink: Sink) {
             runCatching { setCenterFreq(f); check(writeFails == before) { "control transfer refused" } }
                 .onSuccess { appliedFreq = f }.onFailure { retuneFailed(it); ok = false }
         }
-        if (wantGain() != appliedGain) {
-            val g = wantGain(); val before = writeFails
-            runCatching { applyGain(g); check(writeFails == before) { "control transfer refused" } }
-                .onSuccess { appliedGain = g }.onFailure { retuneFailed(it); ok = false }
+        if (wantGain() != appliedGain || targetOutputStep != appliedOutput) {
+            val g = wantGain(); val out = targetOutputStep; val before = writeFails
+            runCatching { applyGain(g, out); check(writeFails == before) { "control transfer refused" } }
+                .onSuccess { appliedGain = g; appliedOutput = out }.onFailure { retuneFailed(it); ok = false }
         }
         if (ok) retuneError = null
         return ok
@@ -852,7 +861,7 @@ open class RtlSdrDongle(private val sink: Sink) {
      * Two uneven 16-step stages walked to the asked total, or with [GAIN_AUTO] the tuner's own automatic gain. The
      * app's AGC never uses the tuner's (it parks near minimum); it is there when the user asks for it.
      */
-    private fun applyGain(tenthDb: Int) {
+    private fun applyGain(tenthDb: Int, output: Int) {
         i2cRepeater(true)
         if (tenthDb == GAIN_AUTO) {
             tunerWriteMask(0x05, 0x00, 0x10)    // LNA automatic
@@ -864,7 +873,7 @@ open class RtlSdrDongle(private val sink: Sink) {
             tunerWriteMask(0x07, 0x00, 0x10)    // mixer manual
             tunerWriteMask(0x05, lna, 0x0f)
             tunerWriteMask(0x07, mix, 0x0f)
-            tunerWriteMask(0x0c, 0x08, 0x9f)    // output stage fixed at about 13.5 dB
+            tunerWriteMask(0x0c, output, 0x9f)
         }
         i2cRepeater(false)
     }
