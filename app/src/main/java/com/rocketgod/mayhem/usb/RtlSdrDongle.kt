@@ -42,6 +42,8 @@ open class RtlSdrDongle(private val sink: Sink) {
         fun rateChanged(rateHz: Int) {}
         /** A fresh pool of reads: any gap before it is not lost samples. */
         fun poolStarted(rateHz: Int, poolSamples: Int, bufferSamples: Int) {}
+        /** A retune landed just now, after [ms] of register writes. Reads that finished earlier still follow it. */
+        fun retuned(freqHz: Long, ms: Double) {}
         /** [len] bytes of I/Q, offset binary. [buf] is reused, so copy what is kept. */
         fun onIq(buf: ByteArray, len: Int)
         fun stopped() {}
@@ -511,9 +513,9 @@ open class RtlSdrDongle(private val sink: Sink) {
                 .onFailure { appliedRtlAgc = -1; retuneFailed(it); ok = false }
         }
         if (targetFreqHz != appliedFreq) {
-            val f = targetFreqHz; val before = writeFails
+            val f = targetFreqHz; val before = writeFails; val began = System.nanoTime()
             runCatching { setCenterFreq(f); check(writeFails == before) { "control transfer refused" } }
-                .onSuccess { appliedFreq = f }.onFailure { retuneFailed(it); ok = false }
+                .onSuccess { appliedFreq = f; runCatching { sink.retuned(f, (System.nanoTime() - began) / 1e6) } }.onFailure { retuneFailed(it); ok = false }
         }
         if (wantGain() != appliedGain || targetOutputStep != appliedOutput) {
             val g = wantGain(); val out = targetOutputStep; val before = writeFails
